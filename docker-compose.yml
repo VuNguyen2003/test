@@ -1,0 +1,82 @@
+services:
+  # 1. Database (PostgreSQL)
+  db:
+    image: postgres:16-alpine
+    container_name: holacrm_db
+    restart: always
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres_password
+      POSTGRES_DB: holacrm
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+
+  # 2. PgAdmin (Quản trị DB qua Web)
+  pgadmin:
+    image: dpage/pgadmin4
+    container_name: holacrm_pgadmin
+    restart: always
+    environment:
+      PGADMIN_DEFAULT_EMAIL: admin@holagroup.com
+      PGADMIN_DEFAULT_PASSWORD: admin_password
+    ports:
+      - "5050:80"
+    depends_on:
+      - db
+
+  # 3. Backend (Express.js)
+  backend:
+    build:
+      context: ./be
+      dockerfile: Dockerfile
+    container_name: holacrm_be
+    restart: always
+    environment:
+      DATABASE_URL: "postgresql://postgres:postgres_password@db:5432/holacrm?schema=public"
+      PORT: 5000
+      JWT_SECRET: "your_super_secret_jwt_key_hola_crm_2026"
+    ports:
+      - "5000:5000"
+    volumes:
+      - ./be:/app
+      - /app/node_modules
+    depends_on:
+      - db
+
+  # 4. Frontend (Vite/React)
+  frontend:
+    build:
+      context: ./fe
+      dockerfile: Dockerfile
+    container_name: holacrm_fe
+    restart: always
+    ports:
+      - "5173:5173"
+    environment:
+      VITE_API_URL: "http://localhost:5000"
+    volumes:
+      - ./fe:/app
+      - /app/node_modules
+    depends_on:
+      - backend
+
+  # 5. Prisma Studio (Quản trị DB trực quan)
+  studio:
+    build:
+      context: ./be
+      dockerfile: Dockerfile
+    container_name: holacrm_studio
+    restart: always
+    environment:
+      DATABASE_URL: "postgresql://postgres:postgres_password@db:5432/holacrm?schema=public"
+    ports:
+      - "5555:5555"
+    command: npx prisma studio --port 5555 --browser none
+    depends_on:
+      - db
+      - backend
+
+volumes:
+  postgres_data:

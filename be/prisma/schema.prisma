@@ -1,0 +1,1049 @@
+// =============================================================================
+// schema.prisma — CRM MVP · v4 (RBAC Edition)
+// =============================================================================
+//
+// Tổ chức theo 8 giai đoạn nghiệp vụ — làm lần lượt từ trên xuống:
+//
+//   Phase 1 — Auth & System        : Role, Permission, RolePermission, User, Group, Member
+//   Phase 2 — Product & Inventory  : Warehouse, PriceList, Product, Inventory, InventoryTransaction
+//   Phase 3 — Lead & Campaign      : Campaign, Lead
+//   Phase 4 — Customer Management  : Customer, ContactPerson, Task, CustomerRequest, Activity
+//   Phase 5 — Sales Pipeline       : Opportunity, Quotation, QuotationItem
+//   Phase 6 — Order & Fulfillment  : Order, OrderItem, Shipment
+//   Phase 7 — Finance              : Contract, Invoice, Payment
+//   Phase 8 — Supporting Features  : Tag, EntityTag, Attachment, Notification
+//
+// CHANGELOG v4 (RBAC):
+//   ✅ Permission                   — định nghĩa quyền theo resource + action
+//   ✅ RolePermission               — bảng trung gian Role <-> Permission
+//   ✅ PermissionAction enum        — create/read/update/delete/export/approve
+//   ✅ PermissionResource enum      — liệt kê toàn bộ resource trong hệ thống
+//   ✅ Lead.ownedBy / teamId        — row-level ownership: sales thấy của mình, manager thấy cả team
+//   ✅ Opportunity.ownedBy / teamId — tương tự Lead
+//   ✅ Customer.teamId              — customer thuộc về team nào
+//
+// =============================================================================
+// CƠ CHẾ PHÂN QUYỀN (đọc trước khi implement)
+// =============================================================================
+//
+// [1] FEATURE GATE — kiểm soát "ai làm được gì"
+//     Trước mỗi action, application layer kiểm tra:
+//       user.role.permissions.some(p => p.resource === 'invoice' && p.action === 'create')
+//     Nếu không có → trả 403 Forbidden.
+//
+// [2] DATA SCOPE — kiểm soát "ai thấy gì"
+//     Khi query Lead / Opportunity / Customer, application layer tự động inject filter:
+//
+//     - Sales thông thường:
+//         WHERE ownedBy = :userId
+//         OR teamId IN (SELECT groupId FROM members WHERE userId = :userId)
+//
+//     - Manager (có permission read trên toàn resource):
+//         Không inject filter → thấy tất cả trong team hoặc toàn hệ thống
+//         (tùy logic business: kiểm tra thêm teamId nếu cần)
+//
+//     - Admin / Director:
+//         Không inject filter → thấy toàn bộ
+//
+// [3] APPROVE FLOW — các action nhạy cảm (approve contract, approve payment lớn)
+//     Chỉ role có permission {resource: 'contract', action: 'approve'} mới được duyệt.
+//     Logic xử lý hoàn toàn ở application layer.
+//
+// [4] EXPORT
+//     Xuất báo cáo / Excel cần permission riêng {action: 'export'} để tránh lộ data hàng loạt.
+//
+// NOTE: Row-level security (ownedBy / teamId) chỉ áp dụng cho Lead, Opportunity, Customer.
+//       Các entity còn lại (Order, Invoice, Contract...) kế thừa scope qua quan hệ với Customer.
+//
+// =============================================================================
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// =============================================================================
+// ENUMS — Khai báo trước, dùng chung toàn schema
+// =============================================================================
+
+// --- User ---
+
+enum UserStatus {
+  active    // Tài khoản đang hoạt động bình thường
+  inactive  // Tạm nghỉ hoặc chưa kích hoạt
+  suspended // Bị khóa (vi phạm, nghỉ việc...)
+}
+
+// --- RBAC ---
+
+// Hành động có thể thực hiện trên một resource
+enum PermissionAction {
+  create  // Tạo mới record
+  read    // Xem / truy vấn record
+  update  // Chỉnh sửa record
+  delete  // Xóa record (hoặc soft delete)
+  export  // Xuất dữ liệu ra file (Excel, CSV, PDF report)
+  approve // Duyệt các action nhạy cảm: ký hợp đồng, xác nhận thanh toán lớn...
+}
+
+// Danh sách resource trong hệ thống — mỗi màn hình / module chính là một resource
+enum PermissionResource {
+  lead
+  customer
+  opportunity
+  quotation
+  order
+  contract
+  invoice
+  payment
+  product
+  inventory
+  campaign
+  user       // Quản lý tài khoản nội bộ — chỉ Admin mới có
+  report     // Xem báo cáo tổng hợp
+}
+
+// --- Lead ---
+
+enum LeadStatus {
+  new       // Lead mới, chưa được liên hệ
+  contacted // Đã liên hệ ít nhất một lần
+  qualified // Đủ tiêu chí, chuyển sang Opportunity
+  converted // Đã chuyển thành Customer
+  lost      // Không tiềm năng, đóng lại
+}
+
+enum LeadSource {
+  web             // Form đăng ký trên website
+  referral        // Giới thiệu từ khách hàng / đối tác cũ
+  cold_call       // Gọi điện chủ động (outbound)
+  event           // Hội chợ, triển lãm, hội thảo
+  social_media    // Facebook, LinkedIn, TikTok, Zalo...
+  email_campaign  // Chiến dịch email marketing
+  other           // Nguồn khác chưa phân loại
+}
+
+// --- Customer ---
+
+enum CustomerType {
+  individual // Khách hàng cá nhân
+  company    // Doanh nghiệp / tổ chức
+}
+
+enum CustomerStatus {
+  active   // Đang giao dịch bình thường
+  inactive // Lâu không có giao dịch
+  blocked  // Bị khóa (nợ xấu, vi phạm điều khoản...)
+}
+
+// --- Task & Activity ---
+
+enum Priority {
+  low    // Ưu tiên thấp
+  medium // Ưu tiên trung bình
+  high   // Ưu tiên cao — cần xử lý sớm
+}
+
+enum TaskStatus {
+  open        // Mới tạo, chưa bắt đầu
+  in_progress // Đang thực hiện
+  done        // Hoàn thành
+  cancelled   // Hủy bỏ
+}
+
+enum ActivityType {
+  call    // Cuộc gọi điện thoại
+  email   // Gửi / nhận email
+  meeting // Cuộc họp (trực tiếp hoặc online)
+  note    // Ghi chú nội bộ
+  task    // Công việc phát sinh từ activity
+}
+
+enum ActivityStatus {
+  planned   // Đã lên lịch, chưa diễn ra
+  completed // Đã hoàn thành
+  cancelled // Hủy bỏ
+}
+
+// --- Support ---
+
+enum RequestStatus {
+  open        // Yêu cầu mới, chờ xử lý
+  in_progress // Đang xử lý
+  resolved    // Đã giải quyết xong
+  closed      // Đóng (không cần xử lý thêm)
+}
+
+// --- Sales ---
+
+enum OpportunityStage {
+  prospecting   // Tìm kiếm, phát hiện nhu cầu ban đầu
+  qualification // Xác nhận ngân sách, thẩm quyền, nhu cầu, timeline
+  proposal      // Đang chuẩn bị / trình bày đề xuất giải pháp
+  negotiation   // Đàm phán giá cả và điều khoản
+  closed_won    // Thắng — đã chốt hợp đồng / đơn hàng
+  closed_lost   // Thua — mất cơ hội (ghi rõ lý do trong notes)
+}
+
+enum QuotationStatus {
+  draft    // Bản nháp, chưa gửi đi
+  sent     // Đã gửi cho khách hàng
+  accepted // Khách hàng chấp nhận báo giá
+  rejected // Khách hàng từ chối
+  expired  // Hết hạn hiệu lực
+}
+
+// --- Order ---
+
+enum OrderStatus {
+  pending   // Chờ xác nhận từ phía công ty
+  confirmed // Đã xác nhận, đang chuẩn bị hàng
+  shipping  // Đang giao hàng
+  delivered // Đã giao thành công
+  cancelled // Hủy đơn hàng
+}
+
+enum ShipmentStatus {
+  preparing  // Đang đóng gói, chuẩn bị xuất kho
+  shipped    // Đã bàn giao cho đơn vị vận chuyển
+  in_transit // Đang trên đường vận chuyển
+  delivered  // Đã giao đến tay khách hàng
+  failed     // Giao hàng thất bại (không có người nhận, địa chỉ sai...)
+  returned   // Hàng bị hoàn trả về kho
+}
+
+// --- Finance ---
+
+enum ContractStatus {
+  draft      // Bản nháp, chưa có hiệu lực pháp lý
+  active     // Đang có hiệu lực
+  expired    // Hết hạn tự nhiên
+  terminated // Chấm dứt trước hạn (có thể do vi phạm)
+}
+
+enum InvoiceStatus {
+  unpaid  // Chưa thanh toán
+  partial // Thanh toán một phần
+  paid    // Đã thanh toán đủ
+  overdue // Quá hạn thanh toán
+}
+
+enum PaymentStatus {
+  pending   // Đang chờ xác nhận
+  completed // Thanh toán thành công
+  failed    // Thất bại (từ chối, lỗi kỹ thuật...)
+  refunded  // Đã hoàn tiền
+}
+
+enum PaymentMethod {
+  cash          // Tiền mặt
+  bank_transfer // Chuyển khoản ngân hàng
+  card          // Thẻ tín dụng / ghi nợ
+  other         // Phương thức khác (ví điện tử, crypto...)
+}
+
+// --- Product & Inventory ---
+
+enum PriceType {
+  fixed    // Giá cố định tuyệt đối
+  discount // Giảm theo % từ salePrice của Product
+  formula  // Tính theo công thức đặc biệt (mô tả ở application layer)
+}
+
+enum InventoryTransactionType {
+  import       // Nhập kho hàng mới từ nhà cung cấp
+  export       // Xuất kho theo đơn hàng bán
+  adjustment   // Điều chỉnh thủ công sau kiểm kê
+  return_in    // Nhập kho hàng hoàn trả từ khách mua
+  return_out   // Xuất kho hàng hoàn trả lại nhà cung cấp
+  transfer_in  // Nhận hàng chuyển kho từ kho khác
+  transfer_out // Chuyển hàng sang kho khác trong hệ thống
+}
+
+// --- Supporting Features ---
+
+enum NotificationStatus {
+  unread // Chưa đọc
+  read   // Đã đọc
+}
+
+// =============================================================================
+// PHASE 1 — HỆ THỐNG & PHÂN QUYỀN (Auth & System)
+// =============================================================================
+// Làm trước tiên — tất cả phase sau đều phụ thuộc vào User.
+//
+// RBAC flow:
+//   Role → RolePermission → Permission (resource + action)
+//   User → Role → permissions[]
+//   Application layer dùng permissions[] để gate từng feature.
+// =============================================================================
+
+model Role {
+  roleId      Int     @id @default(autoincrement())
+  roleName    String  @db.VarChar(100)  // Tên vai trò: Admin, Sales, Support, Accountant...
+  description String? @db.VarChar(255)  // Mô tả ngắn: vai trò này có quyền làm gì
+
+  users           User[]
+  rolePermissions RolePermission[] // Danh sách quyền được gán cho role này
+
+  @@map("roles")
+}
+
+// Định nghĩa từng quyền cụ thể: resource + action
+// Seed sẵn khi init DB — ít khi thêm mới trong runtime.
+// Ví dụ seed:
+//   { resource: 'lead',     action: 'create' }
+//   { resource: 'invoice',  action: 'approve' }
+//   { resource: 'report',   action: 'export' }
+model Permission {
+  permissionId Int                @id @default(autoincrement())
+  resource     PermissionResource // Đối tượng bị kiểm soát
+  action       PermissionAction   // Hành động được phép
+  description  String?            @db.VarChar(255) // Mô tả thêm cho UI quản lý phân quyền
+
+  rolePermissions RolePermission[]
+
+  @@unique([resource, action]) // Không tạo duplicate permission
+  @@map("permissions")
+}
+
+// Bảng trung gian Role <-> Permission (many-to-many)
+// Gán quyền cho role = INSERT vào bảng này.
+// Thu quyền = DELETE khỏi bảng này.
+model RolePermission {
+  id           Int @id @default(autoincrement())
+  roleId       Int
+  permissionId Int
+
+  role       Role       @relation(fields: [roleId], references: [roleId])
+  permission Permission @relation(fields: [permissionId], references: [permissionId])
+
+  @@unique([roleId, permissionId])
+  @@index([roleId])
+  @@map("role_permissions")
+}
+
+model User {
+  userId      Int        @id @default(autoincrement())
+  firstName   String     @db.VarChar(100)
+  lastName    String     @db.VarChar(100)
+  email       String     @unique @db.VarChar(255)
+  password    String     @db.VarChar(255)  // Đã hash (bcrypt / argon2) — không lưu plaintext
+  phoneNumber String?    @db.VarChar(20)
+  address     String?    @db.VarChar(255)
+  dateOfBirth DateTime?  @db.Date
+  status      UserStatus @default(active)
+  roleId      Int?                         // FK → Role
+  createdAt   DateTime   @default(now()) @db.Timestamptz
+  updatedAt   DateTime   @updatedAt @db.Timestamptz
+
+  role               Role?             @relation(fields: [roleId], references: [roleId])
+  members            Member[]
+  assignedTasks      Task[]            @relation("AssignedTasks")
+  createdTasks       Task[]            @relation("CreatedTasks")
+  leads              Lead[]
+  ownedLeads         Lead[]            @relation("OwnedLeads")         // Lead mà user là owner (data scope)
+  ownedOpportunities Opportunity[]     @relation("OwnedOpportunities") // Opportunity mà user là owner
+  activities         Activity[]
+  customerRequests   CustomerRequest[]
+  opportunities      Opportunity[]     @relation("AssignedOpportunities")
+  quotations         Quotation[]       @relation("CreatedQuotations")
+  orders             Order[]           @relation("CreatedOrders")
+  contracts          Contract[]        @relation("CreatedContracts")
+  notifications      Notification[]
+
+  @@index([roleId])
+  @@map("users")
+}
+
+model Group {
+  groupId     Int     @id @default(autoincrement())
+  name        String  @db.VarChar(255)
+  description String? @db.VarChar(255)
+
+  members       Member[]
+  leads         Lead[]         // Lead thuộc về team này (data scope)
+  opportunities Opportunity[]  // Opportunity thuộc về team này
+  customers     Customer[]     // Customer thuộc về team này
+
+  @@map("groups")
+}
+
+// Bảng trung gian User <-> Group (many-to-many)
+model Member {
+  memberId Int @id @default(autoincrement())
+  userId   Int
+  groupId  Int
+
+  user  User  @relation(fields: [userId], references: [userId])
+  group Group @relation(fields: [groupId], references: [groupId])
+
+  @@unique([userId, groupId])
+  @@index([groupId])
+  @@map("members")
+}
+
+// =============================================================================
+// PHASE 2 — SẢN PHẨM & KHO (Product & Inventory)
+// =============================================================================
+
+model Warehouse {
+  warehouseId Int      @id @default(autoincrement())
+  name        String   @db.VarChar(255)
+  address     String?  @db.VarChar(255)
+  createdAt   DateTime @default(now()) @db.Timestamptz
+
+  inventory             Inventory[]
+  inventoryTransactions InventoryTransaction[]
+
+  @@map("warehouses")
+}
+
+model PriceList {
+  priceListId   Int       @id @default(autoincrement())
+  priceListName String    @db.VarChar(255)
+  description   String?   @db.Text
+  isDefault     Boolean   @default(false)
+  isActive      Boolean   @default(true)
+  validFrom     DateTime? @db.Date
+  validTo       DateTime? @db.Date
+
+  priceListItems PriceListItem[]
+
+  @@map("price_lists")
+}
+
+model PriceListItem {
+  priceListItemId Int       @id @default(autoincrement())
+  priceListId     Int
+  productId       Int
+  minQty          Int       @default(1)
+  priceType       PriceType @default(fixed)
+  fixedPrice      Decimal?  @db.Decimal(19, 2)
+  discount        Decimal?  @db.Decimal(5, 2)
+  extraFee        Decimal?  @db.Decimal(19, 2)
+  roundOffTo      Decimal?  @db.Decimal(19, 2)
+
+  priceList PriceList @relation(fields: [priceListId], references: [priceListId])
+  product   Product   @relation(fields: [productId], references: [productId])
+
+  @@unique([priceListId, productId, minQty])
+  @@index([productId])
+  @@map("price_list_items")
+}
+
+model Category {
+  categoryId   Int     @id @default(autoincrement())
+  categoryName String  @db.VarChar(255)
+  parentId     Int?
+
+  parent   Category?  @relation("CategoryTree", fields: [parentId], references: [categoryId])
+  children Category[] @relation("CategoryTree")
+  products Product[]
+
+  @@index([parentId])
+  @@map("categories")
+}
+
+model Product {
+  productId   Int       @id @default(autoincrement())
+  sku         String?   @unique @db.VarChar(100)
+  productName String    @db.VarChar(255)
+  salePrice   Decimal   @db.Decimal(19, 2)
+  cost        Decimal?  @db.Decimal(19, 2)
+  taxRate     Decimal?  @db.Decimal(5, 2)
+  unit        String?   @db.VarChar(50)
+  description String?   @db.Text
+  isActive    Boolean   @default(true)
+  imageUrl    String?   @db.VarChar(500)
+  categoryId  Int?
+  createdAt   DateTime  @default(now()) @db.Timestamptz
+  updatedAt   DateTime  @updatedAt @db.Timestamptz
+  deletedAt   DateTime? @db.Timestamptz
+
+  category              Category?              @relation(fields: [categoryId], references: [categoryId])
+  priceListItems        PriceListItem[]
+  inventory             Inventory[]
+  inventoryTransactions InventoryTransaction[]
+  orderItems            OrderItem[]
+  quotationItems        QuotationItem[]
+
+  @@index([categoryId])
+  @@map("products")
+}
+
+model Inventory {
+  inventoryId Int      @id @default(autoincrement())
+  quantity    Int      @default(0)
+  productId   Int
+  warehouseId Int
+  updatedAt   DateTime @updatedAt @db.Timestamptz
+
+  product   Product   @relation(fields: [productId], references: [productId])
+  warehouse Warehouse @relation(fields: [warehouseId], references: [warehouseId])
+
+  @@unique([productId, warehouseId])
+  @@index([warehouseId])
+  @@map("inventory")
+}
+
+model InventoryTransaction {
+  transactionId Int                      @id @default(autoincrement())
+  productId     Int
+  warehouseId   Int
+  type          InventoryTransactionType
+  delta         Int
+  qtyBefore     Int
+  qtyAfter      Int
+  orderId       Int?
+  reference     String?  @db.VarChar(255)
+  notes         String?  @db.Text
+  createdBy     Int?
+  createdAt     DateTime @default(now()) @db.Timestamptz
+
+  product   Product   @relation(fields: [productId], references: [productId])
+  warehouse Warehouse @relation(fields: [warehouseId], references: [warehouseId])
+
+  @@index([productId])
+  @@index([warehouseId])
+  @@index([orderId])
+  @@index([createdAt])
+  @@map("inventory_transactions")
+}
+
+// =============================================================================
+// PHASE 3 — TIẾP THỊ & KHÁCH HÀNG TIỀM NĂNG (Lead & Campaign)
+// =============================================================================
+
+model Campaign {
+  campaignId  Int        @id @default(autoincrement())
+  name        String     @db.VarChar(255)
+  description String?    @db.Text
+  source      LeadSource
+  startDate   DateTime?  @db.Date
+  endDate     DateTime?  @db.Date
+  budget      Decimal?   @db.Decimal(19, 2)
+  spent       Decimal?   @db.Decimal(19, 2)
+  isActive    Boolean    @default(true)
+  createdAt   DateTime   @default(now()) @db.Timestamptz
+  updatedAt   DateTime   @updatedAt @db.Timestamptz
+
+  leads Lead[]
+
+  @@map("campaigns")
+}
+
+// Row-level ownership được áp dụng ở model này.
+// Xem cơ chế [2] DATA SCOPE ở đầu file.
+model Lead {
+  leadId     Int        @id @default(autoincrement())
+  fullName   String     @db.VarChar(255)
+  email      String?    @db.VarChar(255)
+  phone      String?    @db.VarChar(20)
+  company    String?    @db.VarChar(255)
+  position   String?    @db.VarChar(100)
+  source     LeadSource @default(other)
+  status     LeadStatus @default(new)
+  notes      String?    @db.Text
+  assignedTo Int?                         // FK → User: sales phụ trách (có thể khác owner)
+  campaignId Int?
+
+  // --- Row-level ownership (RBAC v4) ---
+  // ownedBy:  sales cá nhân sở hữu lead — dùng để filter "lead của tôi"
+  // teamId:   team sở hữu lead — manager dùng để xem "lead của team tôi"
+  // Khi tạo lead mới: ownedBy = assignedTo, teamId = group của assignedTo
+  ownedBy Int? // FK → User
+  teamId  Int? // FK → Group
+
+  convertedAt         DateTime? @db.Timestamptz
+  convertedCustomerId Int?
+
+  createdAt DateTime  @default(now()) @db.Timestamptz
+  updatedAt DateTime  @updatedAt @db.Timestamptz
+  deletedAt DateTime? @db.Timestamptz
+
+  user              User?        @relation(fields: [assignedTo], references: [userId])
+  owner             User?        @relation("OwnedLeads", fields: [ownedBy], references: [userId])
+  team              Group?       @relation(fields: [teamId], references: [groupId])
+  convertedCustomer Customer?    @relation("ConvertedFromLead", fields: [convertedCustomerId], references: [customerId])
+  campaign          Campaign?    @relation(fields: [campaignId], references: [campaignId])
+  activities        Activity[]
+  tags              EntityTag[]
+  attachments       Attachment[]
+
+  @@index([assignedTo])
+  @@index([ownedBy])  // Query "lead của tôi"
+  @@index([teamId])   // Query "lead của team"
+  @@index([convertedCustomerId])
+  @@index([campaignId])
+  @@map("leads")
+}
+
+// =============================================================================
+// PHASE 4 — QUẢN LÝ KHÁCH HÀNG (Customer Management)
+// =============================================================================
+
+// Row-level ownership (teamId) được áp dụng ở model này.
+// Customer không gán cho cá nhân — thuộc về team.
+// Xem cơ chế [2] DATA SCOPE ở đầu file.
+model Customer {
+  customerId  Int            @id @default(autoincrement())
+  firstName   String         @db.VarChar(100)
+  lastName    String         @db.VarChar(100)
+  email       String?        @unique @db.VarChar(255)
+  phoneNumber String?        @db.VarChar(20)
+  address     String?        @db.VarChar(255)
+  companyName String?        @db.VarChar(255)
+  taxCode     String?        @db.VarChar(50)
+  type        CustomerType   @default(individual)
+  status      CustomerStatus @default(active)
+
+  // --- Row-level ownership (RBAC v4) ---
+  // Customer thuộc về team (không gán cá nhân như Lead).
+  // Sales trong cùng team đều thấy được customer của team.
+  teamId Int? // FK → Group
+
+  createdAt DateTime  @default(now()) @db.Timestamptz
+  updatedAt DateTime  @updatedAt @db.Timestamptz
+  deletedAt DateTime? @db.Timestamptz
+
+  team             Group?            @relation(fields: [teamId], references: [groupId])
+  sourceLeads      Lead[]            @relation("ConvertedFromLead")
+  contacts         ContactPerson[]
+  tasks            Task[]
+  contracts        Contract[]
+  customerRequests CustomerRequest[]
+  opportunities    Opportunity[]
+  orders           Order[]
+  quotations       Quotation[]
+  activities       Activity[]
+  tags             EntityTag[]
+  attachments      Attachment[]
+
+  @@index([teamId]) // Query "customer của team"
+  @@map("customers")
+}
+
+model ContactPerson {
+  contactId  Int      @id @default(autoincrement())
+  customerId Int
+  fullName   String   @db.VarChar(255)
+  email      String?  @db.VarChar(255)
+  phone      String?  @db.VarChar(20)
+  position   String?  @db.VarChar(100)
+  department String?  @db.VarChar(100)
+  isPrimary  Boolean  @default(false)
+  notes      String?  @db.Text
+  createdAt  DateTime @default(now()) @db.Timestamptz
+
+  customer Customer @relation(fields: [customerId], references: [customerId])
+
+  @@index([customerId])
+  @@map("contact_persons")
+}
+
+model Task {
+  taskId        Int        @id @default(autoincrement())
+  title         String     @db.VarChar(255)
+  description   String?    @db.Text
+  priority      Priority   @default(medium)
+  status        TaskStatus @default(open)
+  dueDate       DateTime?  @db.Timestamptz
+  customerId    Int?
+  opportunityId Int?
+  assignedTo    Int?
+  createdBy     Int?
+  createdAt     DateTime   @default(now()) @db.Timestamptz
+  updatedAt     DateTime   @updatedAt @db.Timestamptz
+
+  customer    Customer?    @relation(fields: [customerId], references: [customerId])
+  opportunity Opportunity? @relation(fields: [opportunityId], references: [opportunityId])
+  assignee    User?        @relation("AssignedTasks", fields: [assignedTo], references: [userId])
+  creator     User?        @relation("CreatedTasks", fields: [createdBy], references: [userId])
+
+  @@index([customerId])
+  @@index([opportunityId])
+  @@index([assignedTo])
+  @@map("tasks")
+}
+
+model CustomerRequest {
+  requestId  Int           @id @default(autoincrement())
+  title      String        @db.VarChar(255)
+  content    String?       @db.Text
+  priority   Priority      @default(medium)
+  status     RequestStatus @default(open)
+  customerId Int?
+  assignedTo Int?
+  closedAt   DateTime?     @db.Timestamptz
+  createdAt  DateTime      @default(now()) @db.Timestamptz
+  updatedAt  DateTime      @updatedAt @db.Timestamptz
+
+  customer Customer? @relation(fields: [customerId], references: [customerId])
+  user     User?     @relation(fields: [assignedTo], references: [userId])
+
+  @@index([customerId])
+  @@index([assignedTo])
+  @@map("customer_requests")
+}
+
+model Activity {
+  activityId    Int            @id @default(autoincrement())
+  activityType  ActivityType
+  description   String?        @db.Text
+  notes         String?        @db.Text
+  status        ActivityStatus @default(planned)
+  activityTime  DateTime       @db.Timestamptz
+  duration      Int?
+  customerId    Int?
+  leadId        Int?
+  opportunityId Int?
+  userId        Int?
+  createdAt     DateTime       @default(now()) @db.Timestamptz
+  updatedAt     DateTime       @updatedAt @db.Timestamptz
+
+  customer    Customer?    @relation(fields: [customerId], references: [customerId])
+  lead        Lead?        @relation(fields: [leadId], references: [leadId])
+  opportunity Opportunity? @relation(fields: [opportunityId], references: [opportunityId])
+  user        User?        @relation(fields: [userId], references: [userId])
+
+  @@index([customerId])
+  @@index([leadId])
+  @@index([opportunityId])
+  @@map("activities")
+}
+
+// =============================================================================
+// PHASE 5 — CƠ HỘI & BÁO GIÁ (Sales Pipeline)
+// =============================================================================
+
+// Row-level ownership được áp dụng ở model này.
+// Xem cơ chế [2] DATA SCOPE ở đầu file.
+model Opportunity {
+  opportunityId Int              @id @default(autoincrement())
+  name          String           @db.VarChar(255)
+  stage         OpportunityStage @default(prospecting)
+  expectedClose DateTime?        @db.Date
+  priority      Priority         @default(medium)
+  value         Decimal?         @db.Decimal(19, 2)
+  currency      String           @default("VND") @db.VarChar(10)
+  probability   Int?             @default(50)    // 0–100%; weighted forecast = value * probability / 100
+  lostReason    String?          @db.VarChar(255)
+  customerId    Int?
+  assignedTo    Int?             // FK → User: sales phụ trách (có thể khác owner)
+
+  // --- Row-level ownership (RBAC v4) ---
+  // ownedBy:  sales cá nhân sở hữu — dùng filter "deal của tôi"
+  // teamId:   team sở hữu — manager dùng filter "deal của team tôi"
+  ownedBy Int? // FK → User
+  teamId  Int? // FK → Group
+
+  createdAt DateTime @default(now()) @db.Timestamptz
+  updatedAt DateTime @updatedAt @db.Timestamptz
+
+  customer   Customer?   @relation(fields: [customerId], references: [customerId])
+  user       User?       @relation("AssignedOpportunities", fields: [assignedTo], references: [userId])
+  owner      User?       @relation("OwnedOpportunities", fields: [ownedBy], references: [userId])
+  team       Group?      @relation(fields: [teamId], references: [groupId])
+  tasks      Task[]
+  orders     Order[]
+  quotations Quotation[]
+  activities Activity[]
+  contracts  Contract[]
+  tags       EntityTag[]
+
+  @@index([customerId])
+  @@index([assignedTo])
+  @@index([ownedBy]) // Query "deal của tôi"
+  @@index([teamId])  // Query "deal của team"
+  @@map("opportunities")
+}
+
+model Quotation {
+  quotationId   Int             @id @default(autoincrement())
+  quotationCode String?         @unique @db.VarChar(50)
+  quotationDate DateTime        @default(now()) @db.Date
+  expiration    DateTime?       @db.Date
+  paymentTerm   String?         @db.VarChar(100)
+  paymentMethod PaymentMethod?
+  status        QuotationStatus @default(draft)
+  totalAmount   Decimal?        @db.Decimal(19, 2)
+  currency      String          @default("VND") @db.VarChar(10)
+  notes         String?         @db.Text
+  customerId    Int?
+  opportunityId Int?
+  createdBy     Int?
+  createdAt     DateTime        @default(now()) @db.Timestamptz
+  updatedAt     DateTime        @updatedAt @db.Timestamptz
+
+  customer       Customer?       @relation(fields: [customerId], references: [customerId])
+  opportunity    Opportunity?    @relation(fields: [opportunityId], references: [opportunityId])
+  user           User?           @relation("CreatedQuotations", fields: [createdBy], references: [userId])
+  quotationItems QuotationItem[]
+  orders         Order[]
+  contracts      Contract[]
+  attachments    Attachment[]
+
+  @@index([customerId])
+  @@index([opportunityId])
+  @@map("quotations")
+}
+
+model QuotationItem {
+  quotationItemId Int     @id @default(autoincrement())
+  quotationId     Int
+  productId       Int
+  quantity        Int
+  unitPrice       Decimal @db.Decimal(19, 2)
+  discount        Decimal @default(0) @db.Decimal(5, 2)
+  taxRate         Decimal @default(0) @db.Decimal(5, 2)
+  notes           String? @db.VarChar(255)
+
+  quotation Quotation @relation(fields: [quotationId], references: [quotationId])
+  product   Product   @relation(fields: [productId], references: [productId])
+
+  @@index([quotationId])
+  @@index([productId])
+  @@map("quotation_items")
+}
+
+// =============================================================================
+// PHASE 6 — ĐƠN HÀNG & GIAO HÀNG (Order & Fulfillment)
+// =============================================================================
+
+model Order {
+  orderId         Int            @id @default(autoincrement())
+  orderCode       String?        @unique @db.VarChar(50)
+  paymentTerm     String?        @db.VarChar(100)
+  paymentMethod   PaymentMethod?
+  status          OrderStatus    @default(pending)
+  orderDate       DateTime       @default(now()) @db.Date
+  deliveryDate    DateTime?      @db.Date
+  shippingAddress String?        @db.VarChar(500)
+  totalAmount     Decimal?       @db.Decimal(19, 2)
+  taxAmount       Decimal?       @db.Decimal(19, 2)
+  discountAmount  Decimal?       @db.Decimal(19, 2)
+  paidAmount      Decimal        @default(0) @db.Decimal(19, 2)
+  currency        String         @default("VND") @db.VarChar(10)
+  notes           String?        @db.Text
+  customerId      Int?
+  opportunityId   Int?
+  quotationId     Int?
+  createdBy       Int?
+  createdAt       DateTime       @default(now()) @db.Timestamptz
+  updatedAt       DateTime       @updatedAt @db.Timestamptz
+  deletedAt       DateTime?      @db.Timestamptz
+
+  customer    Customer?    @relation(fields: [customerId], references: [customerId])
+  opportunity Opportunity? @relation(fields: [opportunityId], references: [opportunityId])
+  quotation   Quotation?   @relation(fields: [quotationId], references: [quotationId])
+  creator     User?        @relation("CreatedOrders", fields: [createdBy], references: [userId])
+  orderItems  OrderItem[]
+  shipments   Shipment[]
+  invoices    Invoice[]
+  attachments Attachment[]
+
+  @@index([customerId])
+  @@index([opportunityId])
+  @@index([quotationId])
+  @@map("orders")
+}
+
+model OrderItem {
+  orderItemId Int     @id @default(autoincrement())
+  orderId     Int
+  productId   Int
+  quantity    Int
+  unitPrice   Decimal @db.Decimal(19, 2)
+  discount    Decimal @default(0) @db.Decimal(5, 2)
+  taxRate     Decimal @default(0) @db.Decimal(5, 2)
+  notes       String? @db.VarChar(255)
+
+  order   Order   @relation(fields: [orderId], references: [orderId])
+  product Product @relation(fields: [productId], references: [productId])
+
+  @@index([orderId])
+  @@index([productId])
+  @@map("order_items")
+}
+
+model Shipment {
+  shipmentId   Int            @id @default(autoincrement())
+  orderId      Int
+  shipmentCode String?        @unique @db.VarChar(50)
+  carrier      String?        @db.VarChar(100)
+  trackingCode String?        @db.VarChar(100)
+  status       ShipmentStatus @default(preparing)
+  shippedAt    DateTime?      @db.Timestamptz
+  deliveredAt  DateTime?      @db.Timestamptz
+  shippingFee  Decimal?       @db.Decimal(19, 2)
+  notes        String?        @db.Text
+  createdAt    DateTime       @default(now()) @db.Timestamptz
+  updatedAt    DateTime       @updatedAt @db.Timestamptz
+
+  order Order @relation(fields: [orderId], references: [orderId])
+
+  @@index([orderId])
+  @@map("shipments")
+}
+
+// =============================================================================
+// PHASE 7 — HỢP ĐỒNG, HOÁ ĐƠN & THANH TOÁN (Finance)
+// =============================================================================
+
+model Contract {
+  contractId    Int            @id @default(autoincrement())
+  contractCode  String?        @unique @db.VarChar(100)
+  startDate     DateTime?      @db.Date
+  endDate       DateTime?      @db.Date
+  signedDate    DateTime?      @db.Date
+  value         Decimal?       @db.Decimal(19, 2)
+  currency      String         @default("VND") @db.VarChar(10)
+  priority      Priority       @default(medium)
+  status        ContractStatus @default(draft)
+  description   String?        @db.Text
+  customerId    Int?
+  opportunityId Int?
+  quotationId   Int?
+  createdBy     Int?
+  createdAt     DateTime       @default(now()) @db.Timestamptz
+  updatedAt     DateTime       @updatedAt @db.Timestamptz
+
+  customer    Customer?    @relation(fields: [customerId], references: [customerId])
+  opportunity Opportunity? @relation(fields: [opportunityId], references: [opportunityId])
+  quotation   Quotation?   @relation(fields: [quotationId], references: [quotationId])
+  creator     User?        @relation("CreatedContracts", fields: [createdBy], references: [userId])
+  invoices    Invoice[]
+  attachments Attachment[]
+
+  @@index([customerId])
+  @@index([opportunityId])
+  @@index([quotationId])
+  @@map("contracts")
+}
+
+model Invoice {
+  invoiceId   Int           @id @default(autoincrement())
+  invoiceCode String?       @unique @db.VarChar(50)
+  invoiceDate DateTime      @default(now()) @db.Date
+  dueDate     DateTime?     @db.Date
+  totalAmount Decimal?      @db.Decimal(19, 2)
+  paidAmount  Decimal       @default(0) @db.Decimal(19, 2)
+  currency    String        @default("VND") @db.VarChar(10)
+  status      InvoiceStatus @default(unpaid)
+  notes       String?       @db.Text
+  orderId     Int?
+  contractId  Int?
+  // NOTE: orderId và contractId không thể cùng có giá trị — app layer kiểm soát
+  createdAt   DateTime      @default(now()) @db.Timestamptz
+  updatedAt   DateTime      @updatedAt @db.Timestamptz
+
+  order    Order?    @relation(fields: [orderId], references: [orderId])
+  contract Contract? @relation(fields: [contractId], references: [contractId])
+  payments Payment[]
+
+  @@index([orderId])
+  @@index([contractId])
+  @@map("invoices")
+}
+
+model Payment {
+  paymentId     Int           @id @default(autoincrement())
+  amount        Decimal       @db.Decimal(19, 2)
+  paymentMethod PaymentMethod @default(cash)
+  paymentDate   DateTime      @db.Date
+  status        PaymentStatus @default(pending)
+  reference     String?       @db.VarChar(255)
+  notes         String?       @db.VarChar(255)
+  invoiceId     Int?
+  createdAt     DateTime      @default(now()) @db.Timestamptz
+
+  invoice Invoice? @relation(fields: [invoiceId], references: [invoiceId])
+
+  @@index([invoiceId])
+  @@map("payments")
+}
+
+// =============================================================================
+// PHASE 8 — TÍNH NĂNG PHỤ TRỢ (Supporting Features)
+// =============================================================================
+
+model Tag {
+  tagId     Int      @id @default(autoincrement())
+  name      String   @unique @db.VarChar(100)
+  color     String?  @db.VarChar(7)
+  createdAt DateTime @default(now()) @db.Timestamptz
+
+  entityTags EntityTag[]
+
+  @@map("tags")
+}
+
+model EntityTag {
+  entityTagId   Int  @id @default(autoincrement())
+  tagId         Int
+  leadId        Int?
+  customerId    Int?
+  opportunityId Int?
+
+  tag         Tag          @relation(fields: [tagId], references: [tagId])
+  lead        Lead?        @relation(fields: [leadId], references: [leadId])
+  customer    Customer?    @relation(fields: [customerId], references: [customerId])
+  opportunity Opportunity? @relation(fields: [opportunityId], references: [opportunityId])
+
+  @@index([tagId])
+  @@index([leadId])
+  @@index([customerId])
+  @@index([opportunityId])
+  @@map("entity_tags")
+}
+
+model Attachment {
+  attachmentId Int      @id @default(autoincrement())
+  fileName     String   @db.VarChar(255)
+  fileUrl      String   @db.VarChar(1000)
+  mimeType     String?  @db.VarChar(100)
+  fileSize     Int?
+  notes        String?  @db.VarChar(255)
+  uploadedBy   Int?
+  createdAt    DateTime @default(now()) @db.Timestamptz
+
+  leadId      Int?
+  customerId  Int?
+  quotationId Int?
+  orderId     Int?
+  contractId  Int?
+
+  lead      Lead?      @relation(fields: [leadId], references: [leadId])
+  customer  Customer?  @relation(fields: [customerId], references: [customerId])
+  quotation Quotation? @relation(fields: [quotationId], references: [quotationId])
+  order     Order?     @relation(fields: [orderId], references: [orderId])
+  contract  Contract?  @relation(fields: [contractId], references: [contractId])
+
+  @@index([leadId])
+  @@index([customerId])
+  @@index([quotationId])
+  @@index([orderId])
+  @@index([contractId])
+  @@map("attachments")
+}
+
+model Notification {
+  notificationId Int                @id @default(autoincrement())
+  userId         Int
+  title          String             @db.VarChar(255)
+  content        String?            @db.Text
+  status         NotificationStatus @default(unread)
+  entityType     String?            @db.VarChar(50)
+  entityId       Int?
+  createdAt      DateTime           @default(now()) @db.Timestamptz
+
+  user User @relation(fields: [userId], references: [userId])
+
+  @@index([userId, status])
+  @@index([createdAt])
+  @@map("notifications")
+}
